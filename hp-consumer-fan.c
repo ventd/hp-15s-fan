@@ -1,38 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * HP Laptop 15s-fq5xxx fan control driver
+ * HP consumer-laptop fan control driver
  *
- * Exposes a hwmon interface (pwm1, fan1_input, temp1_input) on top of
- * the ACPI EC. Reverse engineered against board 8A20, BIOS F.22.
+ * Multi-board hwmon driver for HP consumer laptops whose EC firmware
+ * exposes a direct PWM register but whose BIOS+WMI surface refuses to
+ * expose `pwm1` to userspace. Each supported board contributes a
+ * `struct hp_board_info` row + a DMI match in `hp_dmi_table`.
  *
- * The fan-control surface on this HP firmware is:
+ * First supported board: HP Laptop 15s-fq5xxx (board 8A20, BIOS F.22+).
  *
- *   EC[0x2C]  unlock — write 0x08 to enable manual PWM (any non-default
- *                       value re-locks fan control; restore to 0xFF on
- *                       module unload to hand back to BIOS curve).
- *   EC[0x2E]  pwm    — period value (smaller = faster fan).
- *                       Empirically: RPM ≈ 9300 / period.
- *                       Only accepts writes while EC[0x2C] != 0xFF.
- *   EC[0xB0]  RPM1   — tach period low byte (independent reading).
- *   EC[0xB1]  RPM2   — tach period high byte.
- *                       Period = (RPM2 << 8) | RPM1. RPM = 480000/period.
- *                       This matches DSDT \_SB.PC00.LPCB.EC0.FRSP().
- *   EC[0x58]  CPU temp in °C (direct decimal, no offset).
- *   EC[0xF4]  SFAN   — BIOS "fan state hint" (0=auto, 0x02=off). Other
- *                       values land in the BIOS curve enum but are
- *                       ignored on this firmware. NOT a duty register.
+ * See docs/board-classification.md for the survey of other HP consumer
+ * laptops we've evaluated — including the ones whose EC firmware
+ * forbids every userspace fan-control path we could find. Those
+ * boards are documented but deliberately NOT listed in `hp_dmi_table`
+ * so this driver stays out of their way.
  *
- * The existing NBFC profile for this board (CarlosGS) targeted EC[0xF4]
- * with values 0x33..0x40 — those are no-ops on F.22. The correct
- * surface (EC[0x2C] unlock + EC[0x2E] period) was discovered by
- * cross-referencing the eq2/eq3 sibling NBFC profiles'
- * RegisterWriteConfigurations and confirmed empirically.
- *
- * All EC R/W goes through the kernel's acpi_ec_read/acpi_ec_write,
- * which serialise with the ACPI EC driver's own transactions. Works
- * under kernel Lockdown=integrity because we never touch /dev/port.
- *
- * DMI-matched against HP / board 8A20.
+ * Reverse-engineered against the listed boards individually. Adding a
+ * new HP model is data-only: append a `struct hp_board_info` and a
+ * matching `dmi_system_id` row that points at it via `driver_data`.
  */
 
 #include <linux/acpi.h>
@@ -44,7 +29,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 
-#define DRIVER_NAME	"hp_15s_fan"
+#define DRIVER_NAME	"hp_consumer_fan"
 
 /*
  * Per-board EC layout. New HP models go in `hp_boards[]` below, each
@@ -96,7 +81,7 @@ struct hp_board_info {
 #define MODE_AUTO	2
 #define MODE_DEFAULT	MODE_AUTO	/* safe handoff at load */
 
-struct hp15s_fan {
+struct hp_fan {
 	const struct hp_board_info *board;
 	struct mutex lock;
 	acpi_handle frsp_handle;	/* resolved at probe; NULL if no FRSP */
@@ -146,7 +131,7 @@ static u8 period_to_pwm(const struct hp_board_info *b, u8 period)
  *   AUTO     -> re-lock EC + SFAN_AUTO  (BIOS curve owns the fan)
  *   FULL_OFF -> re-lock EC + SFAN_OFF   (BIOS holds fan off)
  */
-static int hp15s_apply(struct hp15s_fan *data)
+static int hp_fan_apply(struct hp_fan *data)
 {
 	const struct hp_board_info *b = data->board;
 	int err;
@@ -175,11 +160,11 @@ static int hp15s_apply(struct hp15s_fan *data)
 }
 
 /*
- * Call \_SB.PC00.LPCB.EC0.FRSP() to read the current fan RPM. The
- * method does the (480000 / period) divide internally and returns
- * an integer in RPM. Returns 0 if FRSP wasn't found at probe.
+ * Read the current fan RPM. If the board's DSDT exposes an FRSP()-style
+ * method we evaluate that (it does the 480000/period divide for us);
+ * otherwise we compute RPM ourselves from the EC tach-period bytes.
  */
-static int hp15s_read_rpm(struct hp15s_fan *data, unsigned int *rpm)
+static int hp_fan_read_rpm(struct hp_fan *data, unsigned int *rpm)
 {
 	unsigned long long out = 0;
 	acpi_status st;
@@ -210,8 +195,8 @@ static int hp15s_read_rpm(struct hp15s_fan *data, unsigned int *rpm)
 
 /* ───── hwmon ops ───── */
 
-static umode_t hp15s_is_visible(const void *drv, enum hwmon_sensor_types t,
-				u32 attr, int chan)
+static umode_t hp_fan_is_visible(const void *drv, enum hwmon_sensor_types t,
+				 u32 attr, int chan)
 {
 	switch (t) {
 	case hwmon_fan:
@@ -230,10 +215,10 @@ static umode_t hp15s_is_visible(const void *drv, enum hwmon_sensor_types t,
 	}
 }
 
-static int hp15s_read(struct device *dev, enum hwmon_sensor_types t,
-		      u32 attr, int chan, long *val)
+static int hp_fan_read(struct device *dev, enum hwmon_sensor_types t,
+		       u32 attr, int chan, long *val)
 {
-	struct hp15s_fan *data = dev_get_drvdata(dev);
+	struct hp_fan *data = dev_get_drvdata(dev);
 	int err = 0;
 
 	mutex_lock(&data->lock);
@@ -241,7 +226,7 @@ static int hp15s_read(struct device *dev, enum hwmon_sensor_types t,
 	case hwmon_fan: {
 		unsigned int rpm = 0;
 
-		err = hp15s_read_rpm(data, &rpm);
+		err = hp_fan_read_rpm(data, &rpm);
 		if (!err)
 			*val = rpm;
 		break;
@@ -280,10 +265,10 @@ static int hp15s_read(struct device *dev, enum hwmon_sensor_types t,
 	return err;
 }
 
-static int hp15s_write(struct device *dev, enum hwmon_sensor_types t,
-		       u32 attr, int chan, long val)
+static int hp_fan_write(struct device *dev, enum hwmon_sensor_types t,
+			u32 attr, int chan, long val)
 {
-	struct hp15s_fan *data = dev_get_drvdata(dev);
+	struct hp_fan *data = dev_get_drvdata(dev);
 	int err = 0;
 
 	if (t != hwmon_pwm)
@@ -298,7 +283,7 @@ static int hp15s_write(struct device *dev, enum hwmon_sensor_types t,
 		}
 		data->pwm_cached = val;
 		if (data->mode == MODE_MANUAL)
-			err = hp15s_apply(data);
+			err = hp_fan_apply(data);
 		break;
 	case hwmon_pwm_enable:
 		if (val < 0 || val > 2) {
@@ -306,7 +291,7 @@ static int hp15s_write(struct device *dev, enum hwmon_sensor_types t,
 			break;
 		}
 		data->mode = val;
-		err = hp15s_apply(data);
+		err = hp_fan_apply(data);
 		break;
 	default:
 		err = -EOPNOTSUPP;
@@ -315,22 +300,22 @@ static int hp15s_write(struct device *dev, enum hwmon_sensor_types t,
 	return err;
 }
 
-static const struct hwmon_ops hp15s_hwmon_ops = {
-	.is_visible = hp15s_is_visible,
-	.read = hp15s_read,
-	.write = hp15s_write,
+static const struct hwmon_ops hp_fan_hwmon_ops = {
+	.is_visible = hp_fan_is_visible,
+	.read = hp_fan_read,
+	.write = hp_fan_write,
 };
 
-static const struct hwmon_channel_info *hp15s_info[] = {
+static const struct hwmon_channel_info *hp_fan_info[] = {
 	HWMON_CHANNEL_INFO(fan,  HWMON_F_INPUT),
 	HWMON_CHANNEL_INFO(pwm,  HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
 	NULL,
 };
 
-static const struct hwmon_chip_info hp15s_chip_info = {
-	.ops = &hp15s_hwmon_ops,
-	.info = hp15s_info,
+static const struct hwmon_chip_info hp_fan_chip_info = {
+	.ops = &hp_fan_hwmon_ops,
+	.info = hp_fan_info,
 };
 
 /* ───── Board table ───── */
@@ -364,7 +349,7 @@ static const struct hp_board_info hp_board_15s_fq5 = {
 	.frsp_path	 = NULL,  /* FRSP not found at PC00 path on F.22 */
 };
 
-static const struct dmi_system_id hp15s_dmi_table[] = {
+static const struct dmi_system_id hp_dmi_table[] = {
 	{
 		.ident = "HP Laptop 15s-fq5xxx (board 8A20)",
 		.matches = {
@@ -373,22 +358,24 @@ static const struct dmi_system_id hp15s_dmi_table[] = {
 		},
 		.driver_data = (void *)&hp_board_15s_fq5,
 	},
-	/* Future boards land here. */
+	/* Future boards land here. See docs/board-classification.md for
+	 * the survey of HP consumer laptops we've evaluated.
+	 */
 	{}
 };
-MODULE_DEVICE_TABLE(dmi, hp15s_dmi_table);
+MODULE_DEVICE_TABLE(dmi, hp_dmi_table);
 
 /* Resolved at init from dmi_first_match(). */
 static const struct hp_board_info *matched_board;
 
 /* ───── platform driver ───── */
 
-static struct platform_device *hp15s_pdev;
+static struct platform_device *hp_fan_pdev;
 
-static int hp15s_probe(struct platform_device *pdev)
+static int hp_fan_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct hp15s_fan *data;
+	struct hp_fan *data;
 	struct device *hwmon_dev;
 	acpi_status st;
 
@@ -417,8 +404,8 @@ static int hp15s_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, data);
 
-	hwmon_dev = devm_hwmon_device_register_with_info(dev, "hp_15s_fan",
-							 data, &hp15s_chip_info,
+	hwmon_dev = devm_hwmon_device_register_with_info(dev, "hp_consumer_fan",
+							 data, &hp_fan_chip_info,
 							 NULL);
 	if (IS_ERR(hwmon_dev))
 		return PTR_ERR(hwmon_dev);
@@ -430,31 +417,31 @@ static int hp15s_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static void hp15s_remove(struct platform_device *pdev)
+static void hp_fan_remove(struct platform_device *pdev)
 {
-	struct hp15s_fan *data = platform_get_drvdata(pdev);
+	struct hp_fan *data = platform_get_drvdata(pdev);
 
 	/* Hand the fan back to BIOS curve on unload. */
 	mutex_lock(&data->lock);
 	data->mode = MODE_AUTO;
-	hp15s_apply(data);
+	hp_fan_apply(data);
 	mutex_unlock(&data->lock);
 }
 
-static struct platform_driver hp15s_driver = {
+static struct platform_driver hp_fan_driver = {
 	.driver = {
 		.name = DRIVER_NAME,
 	},
-	.probe = hp15s_probe,
-	.remove = hp15s_remove,
+	.probe = hp_fan_probe,
+	.remove = hp_fan_remove,
 };
 
-static int __init hp15s_init(void)
+static int __init hp_fan_init(void)
 {
 	const struct dmi_system_id *match;
 	int err;
 
-	match = dmi_first_match(hp15s_dmi_table);
+	match = dmi_first_match(hp_dmi_table);
 	if (!match) {
 		pr_info(DRIVER_NAME ": board not in supported list; not loading\n");
 		return -ENODEV;
@@ -462,29 +449,29 @@ static int __init hp15s_init(void)
 	matched_board = match->driver_data;
 	pr_info(DRIVER_NAME ": matched %s\n", matched_board->name);
 
-	err = platform_driver_register(&hp15s_driver);
+	err = platform_driver_register(&hp_fan_driver);
 	if (err)
 		return err;
 
-	hp15s_pdev = platform_device_register_simple(DRIVER_NAME, -1, NULL, 0);
-	if (IS_ERR(hp15s_pdev)) {
-		platform_driver_unregister(&hp15s_driver);
-		return PTR_ERR(hp15s_pdev);
+	hp_fan_pdev = platform_device_register_simple(DRIVER_NAME, -1, NULL, 0);
+	if (IS_ERR(hp_fan_pdev)) {
+		platform_driver_unregister(&hp_fan_driver);
+		return PTR_ERR(hp_fan_pdev);
 	}
 
 	return 0;
 }
 
-static void __exit hp15s_exit(void)
+static void __exit hp_fan_exit(void)
 {
-	platform_device_unregister(hp15s_pdev);
-	platform_driver_unregister(&hp15s_driver);
+	platform_device_unregister(hp_fan_pdev);
+	platform_driver_unregister(&hp_fan_driver);
 }
 
-module_init(hp15s_init);
-module_exit(hp15s_exit);
+module_init(hp_fan_init);
+module_exit(hp_fan_exit);
 
 MODULE_AUTHOR("PhoenixDnB <alexhaddow@outlook.com>");
-MODULE_DESCRIPTION("HP Laptop 15s-fq5xxx fan control via ACPI EC + FRSP");
+MODULE_DESCRIPTION("HP consumer-laptop fan control via ACPI EC");
 MODULE_LICENSE("GPL v2");
 MODULE_ALIAS("dmi:*svnHP*:rn8A20*");

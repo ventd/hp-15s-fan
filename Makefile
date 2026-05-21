@@ -1,4 +1,4 @@
-obj-m := hp-15s-fan.o
+obj-m := hp-consumer-fan.o
 
 KVER  ?= $(shell uname -r)
 KDIR  ?= /lib/modules/$(KVER)/build
@@ -15,7 +15,7 @@ install: all
 	depmod -a
 
 load:
-	insmod ./hp-15s-fan.ko
+	insmod ./hp-consumer-fan.ko
 
 unload:
-	rmmod hp_15s_fan
+	rmmod hp_consumer_fan
